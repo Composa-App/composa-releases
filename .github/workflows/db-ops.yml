@@ -12,8 +12,14 @@ name: Composa database ops
 # - Applying uses the Supabase CLI, so the migration history stays correct.
 # - It refuses to run when the database records a migration the repo doesn't have.
 #   Production's history needs repairing before it can pass that check.
-# - This log is public. It prints counts, migration versions and psql's ERROR
-#   lines. It never prints query results or row contents.
+#   staging may record migrations from unmerged pull requests (runs with `sha`).
+#   `allow_unmerged` (staging only) keeps those as they are: they are listed,
+#   left out of the dry run, and given placeholder files for the CLI, which
+#   matches applied migrations by version only. Nothing is reverted.
+# - This log is public. It prints counts, migration versions, the file that
+#   failed, and server ERROR/FATAL lines plus libpq's connection-failure line
+#   with the host masked. COMPOSA_DB_URL must parse strictly, so libpq never
+#   quotes it. It never prints query results, DETAIL lines or row contents.
 
 run-name: 'Composa database ops: ${{ inputs.target }}${{ inputs.apply && '' (apply)'' || '' (dry run)'' }}${{ inputs.sha && format('' at {0}'', inputs.sha) || '''' }}'
 
@@ -35,6 +41,11 @@ on:
         description: Composa commit to take migrations from instead of main (full SHA)
         required: false
         type: string
+      allow_unmerged:
+        description: staging only - keep migrations staging records from unmerged pull requests
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   # One database job per project at a time; a second waits instead of cancelling.
@@ -65,6 +76,10 @@ jobs:
             *) echo "unknown target"; exit 1 ;;
           esac
           [ -n "$DB_URL" ] || { echo "This environment is missing COMPOSA_DB_URL."; exit 1; }
+          # Refuse a URL libpq would have to guess at: its parse errors quote pieces of it,
+          # password included, and this log is public. Never print the URL itself.
+          url_re='^postgres(ql)?://[A-Za-z0-9._-]+:([A-Za-z0-9._~!$&()*+,;=-]|%[0-9A-Fa-f]{2})+@[A-Za-z0-9.-]+(:[0-9]{1,5})?/[A-Za-z0-9_]+(\?[A-Za-z0-9=&_.-]*)?$'
+          [[ "$DB_URL" =~ $url_re ]] || { echo "COMPOSA_DB_URL is not a well-formed postgresql://user:password@host:port/db URL (percent-encode special characters in the password)."; exit 1; }
           [[ "$DB_URL" == *"$want"* ]] || { echo "COMPOSA_DB_URL is not the $TARGET project."; exit 1; }
           echo "secrets match $TARGET"
 
@@ -72,7 +87,10 @@ jobs:
         id: ref
         env:
           SHA: ${{ inputs.sha }}
+          TARGET: ${{ inputs.target }}
+          ALLOW_UNMERGED: ${{ inputs.allow_unmerged }}
         run: |
+          [ "$ALLOW_UNMERGED" != true ] || [ "$TARGET" = staging ] || { echo "allow_unmerged is for staging only"; exit 1; }
           [ -z "$SHA" ] || [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "sha must be a full 40-character commit"; exit 1; }
           echo "ref=${SHA:-main}" >> "$GITHUB_OUTPUT"
 
@@ -87,15 +105,38 @@ jobs:
         working-directory: ${{ runner.temp }}/composa-source
         env:
           DB_URL: ${{ secrets.COMPOSA_DB_URL }}
+          ALLOW_UNMERGED: ${{ inputs.target == 'staging' && inputs.allow_unmerged }}
         run: |
+          psql_errors() {
+            # Only server ERROR/FATAL lines and libpq's "connection to server ... failed" line,
+            # with the host masked. Never libpq's local parse errors (they quote the URL), DETAIL or rows.
+            grep -E 'ERROR:|FATAL:|connection to server .* failed|could not translate host name' "$1" \
+              | sed -E 's#connection to server at "[^"]*" \([^)]*\)#connection to server at [host]#g; s#host name "[^"]*"#host name [host]#g; s#postgres(ql)?://[^ "]*#[db-url]#g' \
+              | cut -c1-300 | tail -n 20 || true
+          }
           ls supabase/migrations/*.sql | xargs -n1 basename | sed 's/_.*//' | sort -u > "$RUNNER_TEMP/local"
-          psql "$DB_URL" -X -q -At -c "select version from supabase_migrations.schema_migrations" 2>/dev/null | sort -u > "$RUNNER_TEMP/remote" \
-            || { echo "Could not read the migration history."; exit 1; }
-          unknown="$(comm -13 "$RUNNER_TEMP/local" "$RUNNER_TEMP/remote" | wc -l)"
-          if [ "$unknown" -ne 0 ]; then
-            echo "The database records $unknown migration(s) this commit doesn't have. Nothing was run."
-            echo "Repair the migration history first."
+          # Check psql itself, not the pipe: a failed connection must not read as an empty history.
+          # A database the CLI has never touched has no history table yet: that is an empty history.
+          if ! psql "$DB_URL" -X -q -At -c "select version from supabase_migrations.schema_migrations" > "$RUNNER_TEMP/remote.raw" 2> "$RUNNER_TEMP/remote.err" \
+            && ! grep -q 'relation "supabase_migrations.schema_migrations" does not exist' "$RUNNER_TEMP/remote.err"; then
+            echo "Could not read the migration history. psql said:"
+            psql_errors "$RUNNER_TEMP/remote.err"
+            echo "If this is a connection failure, check the project is not paused and COMPOSA_DB_URL is current."
             exit 1
+          fi
+          sort -u "$RUNNER_TEMP/remote.raw" > "$RUNNER_TEMP/remote"
+          echo "The database records $(wc -l < "$RUNNER_TEMP/remote") migration(s)."
+          comm -13 "$RUNNER_TEMP/local" "$RUNNER_TEMP/remote" > "$RUNNER_TEMP/unmerged"
+          unknown="$(wc -l < "$RUNNER_TEMP/unmerged")"
+          if [ "$unknown" -ne 0 ]; then
+            echo "The database records $unknown migration(s) this commit doesn't have:"
+            cat "$RUNNER_TEMP/unmerged"
+            if [ "$ALLOW_UNMERGED" = true ]; then
+              echo "allow_unmerged: keeping them as they are (staging)."
+            else
+              echo "Nothing was run. Repair the migration history first, or on staging re-run with allow_unmerged."
+              exit 1
+            fi
           fi
           comm -23 "$RUNNER_TEMP/local" "$RUNNER_TEMP/remote" > "$RUNNER_TEMP/pending"
           echo "$(wc -l < "$RUNNER_TEMP/local") in the repo, $(wc -l < "$RUNNER_TEMP/pending") pending:"
@@ -108,18 +149,39 @@ jobs:
         env:
           DB_URL: ${{ secrets.COMPOSA_DB_URL }}
         run: |
+          psql_errors() {
+            # Only server ERROR/FATAL lines and libpq's "connection to server ... failed" line,
+            # with the host masked. Never libpq's local parse errors (they quote the URL), DETAIL or rows.
+            grep -E 'ERROR:|FATAL:|connection to server .* failed|could not translate host name' "$1" \
+              | sed -E 's#connection to server at "[^"]*" \([^)]*\)#connection to server at [host]#g; s#host name "[^"]*"#host name [host]#g; s#postgres(ql)?://[^ "]*#[db-url]#g' \
+              | cut -c1-300 | tail -n 20 || true
+          }
           log="$RUNNER_TEMP/psql.log"
-          set +e
+          script="$RUNNER_TEMP/dry-run.sql"
+          # Build the script first, so psql dying early cannot break the pipe that feeds it,
+          # and mark each file so the log names the one that failed.
           {
             echo 'begin;'
-            while read -r version; do cat supabase/migrations/"$version"_*.sql; echo; done < "$RUNNER_TEMP/pending"
+            while read -r version; do
+              for file in supabase/migrations/"$version"_*.sql; do
+                name="$(basename "$file")"; [[ "$name" =~ ^[A-Za-z0-9_.-]+$ ]] || name="$version"
+                echo "\\echo '== migration $name'"
+                cat "$file"; echo
+              done
+            done < "$RUNNER_TEMP/pending"
             echo 'rollback;'
-          } | psql "$DB_URL" -X -q -v ON_ERROR_STOP=1 -o /dev/null > "$log" 2>&1
+          } > "$script"
+          set +e
+          psql "$DB_URL" -X -q -v ON_ERROR_STOP=1 -o /dev/null -f "$script" > "$log" 2>&1
           status=$?
           set -e
           if [ $status -ne 0 ]; then
-            echo "A pending file failed and nothing was kept. psql's errors:"
-            grep -E 'ERROR:' "$log" | cut -c1-300 || true
+            echo "A pending file failed (psql exit $status) and nothing was kept."
+            failed="$(grep -E '^== migration ' "$log" | tail -n 1 | sed 's/^== migration //' || true)"
+            if [ -n "$failed" ]; then echo "Failing file (or the one before it, if that one lacks a final semicolon): $failed"
+            else echo "psql stopped before the first migration (connection or transaction start)."; fi
+            echo "psql's errors:"
+            psql_errors "$log"
             exit 1
           fi
           echo "Dry run: the pending files ran without errors and were rolled back."
@@ -131,6 +193,12 @@ jobs:
           DB_URL: ${{ secrets.COMPOSA_DB_URL }}
         run: |
           log="$RUNNER_TEMP/push.log"
+          # Placeholders for migrations staging already records from unmerged pull requests
+          # (allow_unmerged); the CLI skips them as applied. Empty unless that was chosen.
+          while read -r version; do
+            [[ "$version" =~ ^[0-9]{14}$ ]] || { echo "unexpected recorded version"; exit 1; }
+            echo '-- Recorded on staging from an unmerged pull request. Placeholder; never run.' > "supabase/migrations/${version}_unmerged_placeholder.sql"
+          done < "$RUNNER_TEMP/unmerged"
           if ! npx --yes supabase@2.115.0 db push --db-url "$DB_URL" --include-all --yes > "$log" 2>&1; then
             echo "The CLI failed. Its errors:"
             grep -iE 'error' "$log" | sed -E 's#postgres(ql)?://[^ ]+#[db-url]#g' | cut -c1-300 || true
@@ -149,4 +217,4 @@ jobs:
 
       - name: Remove private source
         if: always()
-        run: rm -rf "$RUNNER_TEMP/composa-source" "$RUNNER_TEMP/psql.log" "$RUNNER_TEMP/push.log" "$RUNNER_TEMP/source-key"
+        run: rm -rf "$RUNNER_TEMP/composa-source" "$RUNNER_TEMP/psql.log" "$RUNNER_TEMP/push.log" "$RUNNER_TEMP/source-key" "$RUNNER_TEMP/dry-run.sql" "$RUNNER_TEMP/remote.raw" "$RUNNER_TEMP/remote.err" "$RUNNER_TEMP/unmerged"
