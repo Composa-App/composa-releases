@@ -17,8 +17,9 @@ name: Composa database ops
 #   left out of the dry run, and given placeholder files for the CLI, which
 #   matches applied migrations by version only. Nothing is reverted.
 # - This log is public. It prints counts, migration versions, the file that
-#   failed and psql's ERROR/FATAL/connection lines with any connection string
-#   masked. It never prints query results, DETAIL lines or row contents.
+#   failed, and server ERROR/FATAL lines plus libpq's connection-failure line
+#   with the host masked. COMPOSA_DB_URL must parse strictly, so libpq never
+#   quotes it. It never prints query results, DETAIL lines or row contents.
 
 run-name: 'Composa database ops: ${{ inputs.target }}${{ inputs.apply && '' (apply)'' || '' (dry run)'' }}${{ inputs.sha && format('' at {0}'', inputs.sha) || '''' }}'
 
@@ -75,6 +76,10 @@ jobs:
             *) echo "unknown target"; exit 1 ;;
           esac
           [ -n "$DB_URL" ] || { echo "This environment is missing COMPOSA_DB_URL."; exit 1; }
+          # Refuse a URL libpq would have to guess at: its parse errors quote pieces of it,
+          # password included, and this log is public. Never print the URL itself.
+          url_re='^postgres(ql)?://[A-Za-z0-9._-]+:([A-Za-z0-9._~!$&()*+,;=-]|%[0-9A-Fa-f]{2})+@[A-Za-z0-9.-]+(:[0-9]{1,5})?/[A-Za-z0-9_]+(\?[A-Za-z0-9=&_.-]*)?$'
+          [[ "$DB_URL" =~ $url_re ]] || { echo "COMPOSA_DB_URL is not a well-formed postgresql://user:password@host:port/db URL (percent-encode special characters in the password)."; exit 1; }
           [[ "$DB_URL" == *"$want"* ]] || { echo "COMPOSA_DB_URL is not the $TARGET project."; exit 1; }
           echo "secrets match $TARGET"
 
@@ -103,9 +108,10 @@ jobs:
           ALLOW_UNMERGED: ${{ inputs.target == 'staging' && inputs.allow_unmerged }}
         run: |
           psql_errors() {
-            # ERROR, FATAL and psql's own connection lines; connection strings masked; no DETAIL rows.
-            grep -E 'ERROR:|FATAL:|^psql: |could not|connection to server' "$1" \
-              | sed -E 's#postgres(ql)?://[^ "]+#[db-url]#g; s#password=[^ ]+#password=[masked]#g' \
+            # Only server ERROR/FATAL lines and libpq's "connection to server ... failed" line,
+            # with the host masked. Never libpq's local parse errors (they quote the URL), DETAIL or rows.
+            grep -E 'ERROR:|FATAL:|connection to server .* failed' "$1" \
+              | sed -E 's#connection to server at "[^"]*" \([^)]*\)#connection to server at [host]#g; s#postgres(ql)?://[^ "]*#[db-url]#g' \
               | cut -c1-300 | tail -n 20 || true
           }
           ls supabase/migrations/*.sql | xargs -n1 basename | sed 's/_.*//' | sort -u > "$RUNNER_TEMP/local"
@@ -144,9 +150,10 @@ jobs:
           DB_URL: ${{ secrets.COMPOSA_DB_URL }}
         run: |
           psql_errors() {
-            # ERROR, FATAL and psql's own connection lines; connection strings masked; no DETAIL rows.
-            grep -E 'ERROR:|FATAL:|^psql: |could not|connection to server' "$1" \
-              | sed -E 's#postgres(ql)?://[^ "]+#[db-url]#g; s#password=[^ ]+#password=[masked]#g' \
+            # Only server ERROR/FATAL lines and libpq's "connection to server ... failed" line,
+            # with the host masked. Never libpq's local parse errors (they quote the URL), DETAIL or rows.
+            grep -E 'ERROR:|FATAL:|connection to server .* failed' "$1" \
+              | sed -E 's#connection to server at "[^"]*" \([^)]*\)#connection to server at [host]#g; s#postgres(ql)?://[^ "]*#[db-url]#g' \
               | cut -c1-300 | tail -n 20 || true
           }
           log="$RUNNER_TEMP/psql.log"
@@ -157,7 +164,8 @@ jobs:
             echo 'begin;'
             while read -r version; do
               for file in supabase/migrations/"$version"_*.sql; do
-                echo "\\echo '== migration $(basename "$file")'"
+                name="$(basename "$file")"; [[ "$name" =~ ^[A-Za-z0-9_.-]+$ ]] || name="$version"
+                echo "\\echo '== migration $name'"
                 cat "$file"; echo
               done
             done < "$RUNNER_TEMP/pending"
@@ -169,8 +177,9 @@ jobs:
           set -e
           if [ $status -ne 0 ]; then
             echo "A pending file failed (psql exit $status) and nothing was kept."
-            failed="$(grep -E '^== migration ' "$log" | tail -n 1 | sed 's/^== migration //')"
-            [ -z "$failed" ] || echo "Failing file: $failed"
+            failed="$(grep -E '^== migration ' "$log" | tail -n 1 | sed 's/^== migration //' || true)"
+            if [ -n "$failed" ]; then echo "Failing file (or the one before it, if that one lacks a final semicolon): $failed"
+            else echo "psql stopped before the first migration (connection or transaction start)."; fi
             echo "psql's errors:"
             psql_errors "$log"
             exit 1
