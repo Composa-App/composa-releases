@@ -21,7 +21,7 @@ on:
         required: true
         default: voice
         type: choice
-        options: [voice, agent-chat, figma-oauth, send-invitation, submit-feedback]
+        options: [voice, agent-chat, figma-oauth, send-invitation, submit-feedback, composa-api]
       sha:
         description: Composa commit to deploy instead of main (full SHA)
         required: false
