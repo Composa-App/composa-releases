@@ -110,8 +110,8 @@ jobs:
           psql_errors() {
             # Only server ERROR/FATAL lines and libpq's "connection to server ... failed" line,
             # with the host masked. Never libpq's local parse errors (they quote the URL), DETAIL or rows.
-            grep -E 'ERROR:|FATAL:|connection to server .* failed' "$1" \
-              | sed -E 's#connection to server at "[^"]*" \([^)]*\)#connection to server at [host]#g; s#postgres(ql)?://[^ "]*#[db-url]#g' \
+            grep -E 'ERROR:|FATAL:|connection to server .* failed|could not translate host name' "$1" \
+              | sed -E 's#connection to server at "[^"]*" \([^)]*\)#connection to server at [host]#g; s#host name "[^"]*"#host name [host]#g; s#postgres(ql)?://[^ "]*#[db-url]#g' \
               | cut -c1-300 | tail -n 20 || true
           }
           ls supabase/migrations/*.sql | xargs -n1 basename | sed 's/_.*//' | sort -u > "$RUNNER_TEMP/local"
@@ -152,8 +152,8 @@ jobs:
           psql_errors() {
             # Only server ERROR/FATAL lines and libpq's "connection to server ... failed" line,
             # with the host masked. Never libpq's local parse errors (they quote the URL), DETAIL or rows.
-            grep -E 'ERROR:|FATAL:|connection to server .* failed' "$1" \
-              | sed -E 's#connection to server at "[^"]*" \([^)]*\)#connection to server at [host]#g; s#postgres(ql)?://[^ "]*#[db-url]#g' \
+            grep -E 'ERROR:|FATAL:|connection to server .* failed|could not translate host name' "$1" \
+              | sed -E 's#connection to server at "[^"]*" \([^)]*\)#connection to server at [host]#g; s#host name "[^"]*"#host name [host]#g; s#postgres(ql)?://[^ "]*#[db-url]#g' \
               | cut -c1-300 | tail -n 20 || true
           }
           log="$RUNNER_TEMP/psql.log"
