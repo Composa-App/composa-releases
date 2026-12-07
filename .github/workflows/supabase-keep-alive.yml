@@ -1,0 +1,89 @@
+name: Composa Supabase keep-alive
+
+# Supabase pauses a free-tier project after 7 days without activity, which takes
+# dev.composa.app's backend down (both projects were paused in early December).
+# Every 3 days this makes one read-only request to each project and fails
+# loudly if either does not answer like a running project. Weekly would leave
+# no margin: a late or failed run would cross the 7-day line.
+#
+# - Read-only: GET requests only, with each project's publishable key, held in
+#   repository-level secrets. That needs no environment, so production's
+#   required reviewer doesn't hold up a scheduled run. The key is public by
+#   design, but a secret is masked from the start, so a secret key pasted by
+#   mistake is never printed, and the job refuses to use one.
+# - Each project gets two requests: Auth's health endpoint, and one PostgREST
+#   read of `projects`. Composa grants the anonymous role nothing, so Postgres
+#   answers that read with "permission denied" (401, code 42501). Coming from
+#   Postgres itself, that answer proves the database is up.
+# - The log prints HTTP statuses and, on failure, at most 200 characters of the
+#   response body.
+# - GitHub disables scheduled workflows in a repository with no commits for 60
+#   days. If that happens, re-enable this workflow from the Actions tab.
+
+on:
+  schedule:
+    - cron: '0 9 */3 * *'
+  workflow_dispatch:
+
+concurrency:
+  group: composa-supabase-keep-alive
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  ping:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: composa-staging
+            ref: rvhuftpjserbzyyxnmdz
+            key_var: COMPOSA_STAGING_PUBLISHABLE_KEY
+          - name: Composa production
+            ref: odoqrbmvwvpuzbifbxnr
+            key_var: COMPOSA_PRODUCTION_PUBLISHABLE_KEY
+    name: ${{ matrix.name }}
+    steps:
+      - name: Read from ${{ matrix.name }}
+        env:
+          NAME: ${{ matrix.name }}
+          REF: ${{ matrix.ref }}
+          KEY_VAR: ${{ matrix.key_var }}
+          KEY: ${{ secrets[matrix.key_var] }}
+          BASE: https://${{ matrix.ref }}.supabase.co
+        run: |
+          [ -n "$KEY" ] || { echo "::error::Repository secret $KEY_VAR is not set (the project's sb_publishable_ key)."; exit 1; }
+          [[ "$KEY" == sb_publishable_* ]] || { echo "::error::$KEY_VAR must be a publishable key (sb_publishable_...), never a secret key."; exit 1; }
+          echo "::add-mask::$KEY"
+          body="$RUNNER_TEMP/body"
+          failed=0
+          check() { # label, path, test of a 200 body
+            local status
+            : > "$body"
+            status="$(curl -sS -o "$body" -w '%{http_code}' --max-time 30 --retry 2 --retry-all-errors \
+              -H "apikey: $KEY" -H 'Accept: application/json' "$BASE$2" || true)"
+            [[ "$status" =~ ^[0-9]{3}$ ]] || status=000
+            if [ "$status" = 200 ] && jq -e "$3" "$body" > /dev/null 2>&1; then
+              echo "$1: HTTP $status, running"
+              return 0
+            fi
+            # Postgres refusing the anonymous role: the database answered.
+            if [ "$4" = db ] && [ "$status" = 401 ] && jq -e '.code == "42501"' "$body" > /dev/null 2>&1; then
+              echo "$1: HTTP $status from Postgres (anonymous role has no access), running"
+              return 0
+            fi
+            failed=1
+            excerpt="$(head -c 200 "$body" 2>/dev/null | tr -d '\r' | tr '\n' ' ' || true)"
+            if [ "$status" = 540 ] || grep -qi 'paus' <<< "$excerpt"; then
+              echo "::error title=$NAME is PAUSED::$1 answered HTTP $status: $excerpt. Restore the project in the Supabase dashboard (project $REF)."
+            else
+              echo "::error title=$NAME did not answer as running::$1 answered HTTP $status: $excerpt"
+            fi
+          }
+          check "Auth health" "/auth/v1/health" 'type == "object"'
+          check "Database read" "/rest/v1/projects?select=id&limit=1" 'type == "array"' db
+          [ "$failed" = 0 ] || exit 1
+          echo "$NAME is running."
