@@ -2,9 +2,10 @@ name: Composa Supabase keep-alive
 
 # Supabase pauses a free-tier project after 7 days without activity, which takes
 # dev.composa.app's backend down (both projects were paused in early December).
-# Every 3 days this makes one read-only request to each project and fails
-# loudly if either does not answer like a running project. Weekly would leave
-# no margin: a late or failed run would cross the 7-day line.
+# Every day this makes read-only requests to each project and fails loudly if
+# either does not answer like a running project. Supabase's pausing doc says a
+# few requests a day is typically enough, and daily also absorbs a run GitHub
+# delays or drops.
 #
 # - Read-only: GET requests only, with each project's publishable key, held in
 #   repository-level secrets. That needs no environment, so production's
@@ -22,7 +23,7 @@ name: Composa Supabase keep-alive
 
 on:
   schedule:
-    - cron: '0 9 */3 * *'
+    - cron: '0 9 * * *'
   workflow_dispatch:
 
 concurrency:
